@@ -1,0 +1,8 @@
+build/
+build-*/
+*.ppm
+*.png
+*.o
+*.a
+.DS_Store
+__pycache__/
