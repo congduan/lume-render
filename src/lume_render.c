@@ -910,6 +910,9 @@ static void lume_render_arc_fast(const lume_raster_surf_t *s,
                     continue;
                 }
                 if (alpha > 0) {
+                    if (s->opacity)
+                        alpha = (alpha * (int32_t)(s->opacity - 1u) + 128) >> 8;
+                    if (alpha <= 0) continue;
                     row[px] = (alpha >= 256) ? s->color : lume_raster_blend(s, row[px], alpha);
                 }
             }
@@ -937,6 +940,7 @@ static uint16_t blend_a8(uint16_t src, uint16_t dst, uint8_t a)
 static int cmd_covers_opaque(const lume_draw_cmd_t *c,
                              int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1)
 {
+    if (c->opacity && c->opacity < 257u) return 0;
     if (c->kind == LUME_DRAW_RECT && c->w > 0 && c->h > 0) {
         return c->x <= cx0 && c->y <= cy0 &&
                (int64_t)c->x + c->w >= cx1 && (int64_t)c->y + c->h >= cy1;
@@ -1006,6 +1010,7 @@ static void execute_one_clip_dst(lume_draw_list_t *list, uint16_t *sub_px,
 
     for (size_t i = start; i < list->count; i++) {
         const lume_draw_cmd_t *c = &list->items[i];
+        s.opacity = c->opacity;
         if (c->kind == LUME_DRAW_RECT && c->w > 0 && c->h > 0) {
             int64_t x1 = (int64_t)c->x + c->w, y1 = (int64_t)c->y + c->h;
             if (c->x >= cx1 || x1 <= cx0 || c->y >= cy1 || y1 <= cy0) continue;
@@ -1072,15 +1077,18 @@ static void execute_one_clip_dst(lume_draw_list_t *list, uint16_t *sub_px,
             if (dx0 + cw > sub_w) cw = sub_w - dx0;
             if (dy0 + ch > sub_h) ch = sub_h - dy0;
             if (cw > 0 && ch > 0) {
-                if (c->alpha_pixels) {
+                if (c->alpha_pixels || c->opacity) {
                     /* r297: RGB565A8 - colour plane then A8 plane; blend over
                      * whatever earlier commands painted into this clip. */
                     for (int32_t row = 0; row < ch; row++) {
                         const uint16_t *srow = c->pixels + (size_t)(sy0 + row) * iw + sx0;
-                        const uint8_t *arow = c->alpha_pixels + (size_t)(sy0 + row) * iw + sx0;
+                        const uint8_t *arow = c->alpha_pixels
+                            ? c->alpha_pixels + (size_t)(sy0 + row) * iw + sx0 : NULL;
                         uint16_t *drow = sub_px + (size_t)(dy0 + row) * stride + dx0;
                         for (int32_t col = 0; col < cw; col++) {
-                            uint8_t a = arow[col];
+                            uint8_t a = arow ? arow[col] : 255u;
+                            if (c->opacity)
+                                a = (uint8_t)(((uint32_t)a * (c->opacity - 1u) + 128u) >> 8);
                             if (a) drow[col] = blend_a8(srow[col], drow[col], a);
                         }
                     }

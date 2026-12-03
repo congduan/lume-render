@@ -27,6 +27,8 @@ typedef struct {
      * NULL means opaque (original memcpy path). Appended at the tail so all
      * earlier designated initialisers keep their meaning. */
     const uint8_t *alpha_pixels;
+    /* 0 = legacy opaque; otherwise Q8 opacity + 1 (1 = transparent). */
+    uint16_t opacity;
 } lume_draw_cmd_t;
 typedef struct { int32_t x0, y0, x1, y1; int valid; } lume_render_dirty_t;
 

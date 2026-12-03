@@ -184,6 +184,7 @@ void lume_render_draw_text(uint16_t *pixels, int32_t width, int32_t height,
     (void)lume_raster_arc;
     (void)lume_raster_blit;
     lume_raster_surf_t s = {.px=pixels, .w=width, .h=height, .stride=stride};
+    s.opacity = cmd->opacity;
     lume_raster_set_color(&s, cmd->color);
     layout(cmd->font, cmd->utf8, cmd->w, cmd->h, cmd->text_mode, cmd->text_align,
            &s, cmd->x, cmd->y, 0, 0);

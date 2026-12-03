@@ -57,6 +57,7 @@ typedef struct {
     uint32_t stride;   /* pixels per row (>= w; padding must stay intact)  */
     uint16_t color;    /* stroke colour, RGB565                            */
     uint16_t sr5, sg6, sb5; /* colour channels premultiplied by 256        */
+    uint16_t opacity; /* 0 = legacy opaque, else Q8 alpha + 1 */
 } lume_raster_surf_t;
 
 /* floor(sqrt(v)) for 0 <= v < 2^62, classic restoring square root in 64
@@ -84,6 +85,9 @@ static inline void lume_raster_set_color(lume_raster_surf_t *s, uint16_t c)
     s->sb5 = (uint16_t)(c & 31u);
 }
 
+static inline uint16_t lume_raster_blend(const lume_raster_surf_t *s,
+                                         uint16_t dst, int32_t a);
+
 /* Opaque clipped primitives shared by the optional draw-list renderer.
  * 32-bit word-pair span fill keeps full-screen PSRAM fills ~2x faster and
  * replaces the per-pixel corner test in rounded rects with one isqrt per
@@ -110,8 +114,12 @@ static inline void lume_raster_fill_rect(const lume_raster_surf_t *s,
     int32_t x1 = right > s->w ? s->w : (int32_t)right;
     int32_t y1 = bottom > s->h ? s->h : (int32_t)bottom;
     if (x0 >= x1) return;
-    for (int32_t yy = y0; yy < y1; yy++)
-        lume_raster_fill_span(s->px + (size_t)yy * s->stride, x0, x1, s->color);
+    for (int32_t yy = y0; yy < y1; yy++) {
+        uint16_t *row = s->px + (size_t)yy * s->stride;
+        if (!s->opacity) lume_raster_fill_span(row, x0, x1, s->color);
+        else for (int32_t xx = x0; xx < x1; xx++)
+            row[xx] = lume_raster_blend(s, row[xx], s->opacity - 1u);
+    }
 }
 
 static inline void lume_raster_fill_rounded_rect(const lume_raster_surf_t *s,
@@ -141,8 +149,12 @@ static inline void lume_raster_fill_rounded_rect(const lume_raster_surf_t *s,
             if (l > lx) lx = (int32_t)l;
             if (r < rx) rx = (int32_t)r;
         }
-        if (lx < rx)
-            lume_raster_fill_span(s->px + (size_t)yy * s->stride, lx, rx, s->color);
+        if (lx < rx) {
+            uint16_t *row = s->px + (size_t)yy * s->stride;
+            if (!s->opacity) lume_raster_fill_span(row, lx, rx, s->color);
+            else for (int32_t xx = lx; xx < rx; xx++)
+                row[xx] = lume_raster_blend(s, row[xx], s->opacity - 1u);
+        }
     }
 }
 
@@ -164,6 +176,8 @@ static inline void lume_raster_put(const lume_raster_surf_t *s,
                                    int32_t px, int32_t py, int32_t a)
 {
     if (a <= 0 || px < 0 || py < 0 || px >= s->w || py >= s->h) return;
+    if (s->opacity) a = (a * (int32_t)(s->opacity - 1u) + 128) >> 8;
+    if (a <= 0) return;
     uint16_t *p = s->px + (size_t)py * s->stride + px;
     *p = (a >= 256) ? s->color : lume_raster_blend(s, *p, a);
 }
