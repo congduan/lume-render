@@ -584,6 +584,275 @@ static void arc_tight_bbox(const lume_draw_cmd_t *c,
     *ay1 = (int64_t)c->y + (((int64_t)(smax > 0 ? R_out : r_in_m1) * smax) >> LUME_ARC_TRIG_SHIFT) + pad + 1;
 }
 
+/* r298: bit-exact scanline span-skipping annulus ring / partial arc rasteriser.
+ * Skips the empty exterior (|dx| > dx_out) and empty inner hole (|dx| <= dx_hole)
+ * per scanline using two integer isqrt bounds, merges up to 4 candidate spans
+ * (left/right annulus + cap A/B only on active cap rows), and steps angular
+ * half-plane cross products incrementally. Mathematically bit-identical to
+ * lume_raster_arc() / lume_raster_ring() in lume_raster.h, with 0 B PSRAM. */
+/* Fast bit-exact floor(sqrt(v)): uses 32-bit CLZ-seeded restoring sqrt when v
+ * fits in uint32_t (1 NSAU instruction on Xtensa LX7, avoiding 16-24 wasted
+ * bit-shift iterations in 64-bit lume_raster_isqrt), falling back to 64-bit
+ * lume_raster_isqrt for larger inputs. */
+static inline int32_t arc_isqrt_fast(int64_t v)
+{
+    if (v <= 0) return 0;
+    if ((uint64_t)v <= 0xFFFFFFFFULL) {
+        uint32_t x = (uint32_t)v;
+        uint32_t root = 0;
+        uint32_t shift = (uint32_t)(31 - __builtin_clz(x)) & ~1u;
+        uint32_t bit = 1u << shift;
+        while (bit) {
+            uint32_t t = root + bit;
+            root >>= 1;
+            if (x >= t) { x -= t; root += bit; }
+            bit >>= 2;
+        }
+        return (int32_t)root;
+    }
+    return lume_raster_isqrt(v);
+}
+
+static void lume_render_ring_fast(const lume_raster_surf_t *s,
+                                  int32_t cx, int32_t cy, int32_t r, int32_t width)
+{
+    if (r < 0 || width < 1) return;
+    int32_t hw = (width - 1) >> 1;
+    int32_t r_in = r - hw;
+    int32_t r_out = r + hw;
+    int32_t ext = r_out + 1;
+    int32_t by0 = cy - ext; if (by0 < 0) by0 = 0;
+    int32_t by1 = cy + ext; if (by1 >= s->h) by1 = s->h - 1;
+    int32_t bx0 = cx - ext; if (bx0 < 0) bx0 = 0;
+    int32_t bx1 = cx + ext; if (bx1 >= s->w) bx1 = s->w - 1;
+    if (by0 > by1 || bx0 > bx1) return;
+
+    int64_t r_out_sq = (int64_t)r_out * r_out;
+    int64_t r_outzero_sq = (int64_t)(r_out + 1) * (r_out + 1);
+    int64_t r_in_sq = r_in > 0 ? (int64_t)r_in * r_in : 0;
+    int64_t r_hole_sq = r_in > 1 ? (int64_t)(r_in - 1) * (r_in - 1) : 0;
+    int32_t rout8 = r_out << 8, rinm8 = (r_in - 1) << 8;
+
+    for (int32_t py = by0; py <= by1; py++) {
+        int32_t dy = py - cy;
+        int64_t dy_sq = (int64_t)dy * dy;
+        int64_t rem_out = r_outzero_sq - dy_sq;
+        if (rem_out <= 0) continue;
+        int32_t dx_out = arc_isqrt_fast(rem_out - 1);
+        uint16_t *row = s->px + (size_t)py * s->stride;
+
+        int32_t spans[2][2];
+        int nspans = 0;
+        if (r_in > 1 && dy_sq < r_hole_sq) {
+            int32_t dx_hole = arc_isqrt_fast(r_hole_sq - dy_sq - 1);
+            int32_t lx0 = cx - dx_out, lx1 = cx - dx_hole - 1;
+            int32_t rx0 = cx + dx_hole + 1, rx1 = cx + dx_out;
+            if (lx0 < bx0) lx0 = bx0;
+            if (lx1 > bx1) lx1 = bx1;
+            if (lx0 <= lx1) { spans[nspans][0] = lx0; spans[nspans][1] = lx1; nspans++; }
+            if (rx0 < bx0) rx0 = bx0;
+            if (rx1 > bx1) rx1 = bx1;
+            if (rx0 <= rx1) { spans[nspans][0] = rx0; spans[nspans][1] = rx1; nspans++; }
+        } else {
+            int32_t x0 = cx - dx_out, x1 = cx + dx_out;
+            if (x0 < bx0) x0 = bx0;
+            if (x1 > bx1) x1 = bx1;
+            if (x0 <= x1) { spans[nspans][0] = x0; spans[nspans][1] = x1; nspans++; }
+        }
+
+        for (int sp = 0; sp < nspans; sp++) {
+            for (int32_t px = spans[sp][0]; px <= spans[sp][1]; px++) {
+                int32_t dx = px - cx;
+                int64_t d_sq = (int64_t)dx * dx + dy_sq;
+                if (d_sq >= r_outzero_sq) continue;
+                int32_t a;
+                if (d_sq > r_out_sq)
+                    a = 256 - (arc_isqrt_fast(d_sq << 16) - rout8);
+                else if (r_in > 0 && d_sq < r_hole_sq) continue;
+                else if (r_in > 1 && d_sq < r_in_sq)
+                    a = arc_isqrt_fast(d_sq << 16) - rinm8;
+                else
+                    a = 256;
+                row[px] = (a >= 256) ? s->color : lume_raster_blend(s, row[px], a);
+            }
+        }
+    }
+}
+
+static void lume_render_arc_fast(const lume_raster_surf_t *s,
+                                 int32_t cx, int32_t cy, int32_t r,
+                                 int32_t from, int32_t to, int32_t width)
+{
+    if (r <= 0 || width < 1) return;
+    int32_t raw = to - from;
+    if (raw >= 360 || raw <= -360) {
+        lume_render_ring_fast(s, cx, cy, r, width);
+        return;
+    }
+    if (raw == 0) {
+        lume_raster_arc(s, cx, cy, r, from, to, width);
+        return;
+    }
+
+    int32_t sweep = raw; if (sweep < 0) sweep += 360;
+    int32_t a = from % 360; if (a < 0) a += 360;
+
+    int32_t hw = (width - 1) >> 1;
+    int32_t hw8 = hw << 8;
+    int32_t cap_lim8 = hw8 + 256;
+    int32_t r_out = r + hw, r_in = r - hw;
+    int32_t r_in_m1 = r_in > 1 ? r_in - 1 : 0;
+    int32_t r_out8 = r_out << 8, rinm8 = (r_in - 1) << 8;
+    int64_t r_out_sq = (int64_t)r_out * r_out;
+    int64_t r_outzero_sq = (int64_t)(r_out + 1) * (r_out + 1);
+    int64_t r_in_sq = r_in > 0 ? (int64_t)r_in * r_in : 0;
+    int64_t r_hole_sq = r_in > 1 ? (int64_t)(r_in - 1) * (r_in - 1) : 0;
+    int64_t capzero2 = (int64_t)cap_lim8 * cap_lim8;
+
+    int32_t ca, sa, cb, sb;
+    lume_arc_sincos(a, &ca, &sa);
+    lume_arc_sincos(a + sweep, &cb, &sb);
+    int32_t r8 = r << 8;
+    int32_t eax = (int32_t)(((int64_t)r8 * ca) >> LUME_ARC_TRIG_SHIFT);
+    int32_t eay = (int32_t)(((int64_t)r8 * sa) >> LUME_ARC_TRIG_SHIFT);
+    int32_t ebx = (int32_t)(((int64_t)r8 * cb) >> LUME_ARC_TRIG_SHIFT);
+    int32_t eby = (int32_t)(((int64_t)r8 * sb) >> LUME_ARC_TRIG_SHIFT);
+
+    int32_t cmax = ca > cb ? ca : cb, cmin = ca < cb ? ca : cb;
+    int32_t smax = sa > sb ? sa : sb, smin = sa < sb ? sa : sb;
+    if (lume_arc_has_angle(0,   a, sweep)) cmax = LUME_ARC_TRIG_ONE;
+    if (lume_arc_has_angle(180, a, sweep)) cmin = -LUME_ARC_TRIG_ONE;
+    if (lume_arc_has_angle(90,  a, sweep)) smax = LUME_ARC_TRIG_ONE;
+    if (lume_arc_has_angle(270, a, sweep)) smin = -LUME_ARC_TRIG_ONE;
+    int32_t pad = hw + 2;
+    int32_t R_out = r_out + 1;
+    int32_t bx0 = cx + (int32_t)(((int64_t)(cmin < 0 ? R_out : r_in_m1) * cmin) >> LUME_ARC_TRIG_SHIFT) - pad;
+    int32_t bx1 = cx + (int32_t)(((int64_t)(cmax > 0 ? R_out : r_in_m1) * cmax) >> LUME_ARC_TRIG_SHIFT) + pad;
+    int32_t by0 = cy + (int32_t)(((int64_t)(smin < 0 ? R_out : r_in_m1) * smin) >> LUME_ARC_TRIG_SHIFT) - pad;
+    int32_t by1 = cy + (int32_t)(((int64_t)(smax > 0 ? R_out : r_in_m1) * smax) >> LUME_ARC_TRIG_SHIFT) + pad;
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 >= s->w) bx1 = (int32_t)s->w - 1;
+    if (by1 >= s->h) by1 = (int32_t)s->h - 1;
+    if (bx0 > bx1 || by0 > by1) return;
+
+    int32_t cap_pad = hw + 3;
+    int32_t cax0 = cx + (eax >> 8) - cap_pad, cax1 = cx + (eax >> 8) + cap_pad;
+    int32_t cbx0 = cx + (ebx >> 8) - cap_pad, cbx1 = cx + (ebx >> 8) + cap_pad;
+
+    for (int32_t py = by0; py <= by1; py++) {
+        int32_t dy = py - cy;
+        int32_t dy8 = dy << 8;
+        int64_t dy_sq = (int64_t)dy * dy;
+        int32_t spans[4][2];
+        int nraw = 0;
+
+        int64_t rem_out = r_outzero_sq - dy_sq;
+        if (rem_out > 0) {
+            int32_t dx_out = arc_isqrt_fast(rem_out - 1);
+            if (r_in > 1 && dy_sq < r_hole_sq) {
+                int32_t dx_hole = arc_isqrt_fast(r_hole_sq - dy_sq - 1);
+                int32_t lx0 = cx - dx_out, lx1 = cx - dx_hole - 1;
+                int32_t rx0 = cx + dx_hole + 1, rx1 = cx + dx_out;
+                if (lx0 < bx0) lx0 = bx0;
+                if (lx1 > bx1) lx1 = bx1;
+                if (lx0 <= lx1) { spans[nraw][0] = lx0; spans[nraw][1] = lx1; nraw++; }
+                if (rx0 < bx0) rx0 = bx0;
+                if (rx1 > bx1) rx1 = bx1;
+                if (rx0 <= rx1) { spans[nraw][0] = rx0; spans[nraw][1] = rx1; nraw++; }
+            } else {
+                int32_t x0 = cx - dx_out, x1 = cx + dx_out;
+                if (x0 < bx0) x0 = bx0;
+                if (x1 > bx1) x1 = bx1;
+                if (x0 <= x1) { spans[nraw][0] = x0; spans[nraw][1] = x1; nraw++; }
+            }
+        }
+
+        int32_t fay8 = dy8 - eay;
+        int32_t fby8 = dy8 - eby;
+        int row_has_cap = 0;
+        if (fay8 > -cap_lim8 && fay8 < cap_lim8) {
+            row_has_cap = 1;
+            int32_t x0 = cax0 < bx0 ? bx0 : cax0;
+            int32_t x1 = cax1 > bx1 ? bx1 : cax1;
+            if (x0 <= x1) { spans[nraw][0] = x0; spans[nraw][1] = x1; nraw++; }
+        }
+        if (fby8 > -cap_lim8 && fby8 < cap_lim8) {
+            row_has_cap = 1;
+            int32_t x0 = cbx0 < bx0 ? bx0 : cbx0;
+            int32_t x1 = cbx1 > bx1 ? bx1 : cbx1;
+            if (x0 <= x1) { spans[nraw][0] = x0; spans[nraw][1] = x1; nraw++; }
+        }
+        if (nraw == 0) continue;
+
+        /* Sort <=4 spans by x0 and merge overlaps so no pixel is visited twice. */
+        for (int i = 1; i < nraw; i++) {
+            int32_t k0 = spans[i][0], k1 = spans[i][1];
+            int j = i - 1;
+            while (j >= 0 && spans[j][0] > k0) {
+                spans[j + 1][0] = spans[j][0];
+                spans[j + 1][1] = spans[j][1];
+                j--;
+            }
+            spans[j + 1][0] = k0;
+            spans[j + 1][1] = k1;
+        }
+        int m = 0;
+        for (int i = 0; i < nraw; i++) {
+            if (m > 0 && spans[i][0] <= spans[m - 1][1] + 1) {
+                if (spans[i][1] > spans[m - 1][1]) spans[m - 1][1] = spans[i][1];
+            } else {
+                spans[m][0] = spans[i][0];
+                spans[m][1] = spans[i][1];
+                m++;
+            }
+        }
+
+        uint16_t *row = s->px + (size_t)py * s->stride;
+        int64_t ca_dy = (int64_t)ca * dy;
+        int64_t cb_dy = (int64_t)cb * dy;
+        int64_t fay_sq = row_has_cap ? (int64_t)fay8 * fay8 : 0;
+        int64_t fby_sq = row_has_cap ? (int64_t)fby8 * fby8 : 0;
+
+        for (int sp = 0; sp < m; sp++) {
+            int32_t sx0 = spans[sp][0], sx1 = spans[sp][1];
+            int32_t dx = sx0 - cx;
+            int64_t crossA = ca_dy - (int64_t)sa * dx;
+            int64_t crossB = (int64_t)dx * sb - cb_dy;
+            for (int32_t px = sx0; px <= sx1; px++, dx++, crossA -= sa, crossB += sb) {
+                int32_t inside = (sweep <= 180) ? (crossA >= 0 && crossB >= 0)
+                                                : (crossA >= 0 || crossB >= 0);
+                int32_t alpha;
+                if (inside) {
+                    int64_t d_sq = (int64_t)dx * dx + dy_sq;
+                    if (d_sq >= r_outzero_sq) continue;
+                    if (d_sq > r_out_sq)
+                        alpha = 256 - (arc_isqrt_fast(d_sq << 16) - r_out8);
+                    else if (r_in > 0 && d_sq < r_hole_sq) continue;
+                    else if (r_in > 1 && d_sq < r_in_sq)
+                        alpha = arc_isqrt_fast(d_sq << 16) - rinm8;
+                    else
+                        alpha = 256;
+                } else if (row_has_cap) {
+                    int32_t dx8 = dx << 8;
+                    int32_t fax8 = dx8 - eax;
+                    int32_t fbx8 = dx8 - ebx;
+                    int64_t capA = (int64_t)fax8 * fax8 + fay_sq;
+                    int64_t capB = (int64_t)fbx8 * fbx8 + fby_sq;
+                    int64_t cap = capA < capB ? capA : capB;
+                    if (cap >= capzero2) continue;
+                    alpha = lume_arc_coverage(arc_isqrt_fast(cap), hw8);
+                } else {
+                    continue;
+                }
+                if (alpha > 0) {
+                    row[px] = (alpha >= 256) ? s->color : lume_raster_blend(s, row[px], alpha);
+                }
+            }
+        }
+    }
+}
+
 /* r297: blend one RGB565A8 source pixel over an RGB565 destination. Channels
  * are blended in raw 5/6/5 space with the same +128 rounding as
  * lume_raster_blend(); A8 coverage 0..255 maps to 0..256 so 255 is exact. */
@@ -708,7 +977,7 @@ static void execute_one_clip(lume_draw_list_t *list, uint16_t *pixels,
                 if (mdx * mdx + mdy * mdy < hr * hr) continue;
             }
             lume_raster_set_color(&s, c->color);
-            lume_raster_arc(&s, c->x - cx0, c->y - cy0, c->w, c->from_deg, c->to_deg, c->h);
+            lume_render_arc_fast(&s, c->x - cx0, c->y - cy0, c->w, c->from_deg, c->to_deg, c->h);
             mark_dirty(list, ax0 > cx0 ? ax0 : cx0, ay0 > cy0 ? ay0 : cy0,
                        ax1 < cx1 ? ax1 : cx1, ay1 < cy1 ? ay1 : cy1, width, height);
         } else if (c->kind == LUME_DRAW_TEXT && c->utf8) {
