@@ -30,4 +30,9 @@ int lume_font_advance(const lume_font_t *font, const lume_glyph_t *glyph,
 uint32_t lume_utf8_next(const char **text);
 uint8_t lume_glyph_coverage(const lume_font_t *font, const lume_glyph_t *glyph,
                             uint32_t pixel);
+/* Text blitter's bounded, allocation-free decoded glyph cache. Disabling is
+ * useful for a byte-exact host oracle and baseline benchmark. */
+void lume_glyph_cache_enable(int enabled);
+void lume_glyph_cache_reset(void);
+void lume_glyph_cache_stats(uint32_t *hits, uint32_t *misses);
 #endif
