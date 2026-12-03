@@ -258,6 +258,56 @@ int main(void)
             printf("PASS speedometer multi-rect (%d rects, 0/3 arcs rasterized): single-bbox=%.4f ms vs multi-rect=%.4f ms (%.1fx faster)\n",
                    sp_dmg.count, single_ms, multi_ms, multi_ms > 0 ? single_ms / multi_ms : 0.0);
         }
+
+        /* r299: SRAM line-stripe ring bit-exactness via lume_render_execute_clipped_to().
+         * Rasterise the full 480x480 scene into a 4-row SRAM-sized stripe buffer
+         * (4 * 480 = 1920 px = 3840 B), copy each stripe sequentially back to a
+         * destination frame, and assert 100.0000% pixel identity vs full-frame
+         * lume_render_execute() across both full-width and partial sub-rect clips. */
+        {
+            static uint16_t sram_stripe[4 * 480];
+            static uint16_t fb_stripe[480 * 480];
+            lume_render_execute(&dlist, fb_full, 480, 480, 480);
+            memset(fb_stripe, 0x5A, sizeof(fb_stripe));
+
+            /* Full-width 4-row stripes */
+            for (int32_t y = 0; y < 480; y += 4) {
+                int32_t y1 = y + 4 <= 480 ? y + 4 : 480;
+                lume_render_dirty_t clip = {0, y, 480, y1, 1};
+                if (!lume_render_list_covers_opaque(&dlist, &clip)) {
+                    lume_raster_fill_span(sram_stripe, 0, (y1 - y) * 480, 0x0000);
+                }
+                lume_render_execute_clipped_to(&dlist, sram_stripe, 480, 480, 480, &clip);
+                memcpy(fb_stripe + (size_t)y * 480, sram_stripe,
+                       (size_t)(y1 - y) * 480 * sizeof(uint16_t));
+            }
+            assert(memcmp(fb_stripe, fb_full, sizeof(fb_full)) == 0);
+
+            /* Partial-width sub-rect stripes (odd/non-zero x0, narrow stride) */
+            lume_render_dirty_t sub_rect = {64, 50, 340, 390, 1};
+            int32_t rw = sub_rect.x1 - sub_rect.x0;
+            int32_t srows = (4 * 480) / rw;
+            assert(srows >= 4);
+            for (int32_t y = sub_rect.y0; y < sub_rect.y1; y++) {
+                lume_raster_fill_span(fb_stripe + (size_t)y * 480, sub_rect.x0, sub_rect.x1, 0xBEEF);
+            }
+            for (int32_t y = sub_rect.y0; y < sub_rect.y1; y += srows) {
+                int32_t y1 = y + srows <= sub_rect.y1 ? y + srows : sub_rect.y1;
+                int32_t rh = y1 - y;
+                lume_render_dirty_t clip = {sub_rect.x0, y, sub_rect.x1, y1, 1};
+                if (!lume_render_list_covers_opaque(&dlist, &clip)) {
+                    lume_raster_fill_span(sram_stripe, 0, rh * rw, 0x0000);
+                }
+                lume_render_execute_clipped_to(&dlist, sram_stripe, 480, 480, (uint32_t)rw, &clip);
+                for (int32_t r = 0; r < rh; r++) {
+                    memcpy(fb_stripe + (size_t)(y + r) * 480 + sub_rect.x0,
+                           sram_stripe + (size_t)r * rw,
+                           (size_t)rw * sizeof(uint16_t));
+                }
+            }
+            assert(memcmp(fb_stripe, fb_full, sizeof(fb_full)) == 0);
+            puts("PASS r299 SRAM stripe lume_render_execute_clipped_to (full + sub-rect bit-exact)");
+        }
     }
     return 0;
 }

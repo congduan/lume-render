@@ -85,6 +85,13 @@ lume_render_dirty_t lume_damage_bands_bounds(const lume_damage_bands_t *b);
  * union/subtract ops are finished, preserving pairwise disjointness and exact
  * pixel coverage while minimising flush/clip rect count. */
 void lume_damage_bands_compact(lume_damage_bands_t *b);
+/* r299: coalesce nearby pairwise-disjoint bands into fewer flush windows when
+ * their enclosing bounding box adds <= max_waste_px extra pixels and does not
+ * overlap any other band. Preserves strict pairwise disjointness and covers
+ * every input band while reducing CASET/RASET command overhead on QSPI. */
+void lume_damage_bands_merge_windows(const lume_damage_bands_t *in,
+                                     lume_damage_bands_t *out,
+                                     int32_t max_waste_px);
 
 void lume_render_init(lume_draw_list_t *list, lume_draw_cmd_t *storage, size_t capacity);
 int lume_render_push(lume_draw_list_t *list, lume_draw_cmd_t cmd);
@@ -95,6 +102,15 @@ void lume_render_execute(lume_draw_list_t *list, uint16_t *pixels,
 void lume_render_execute_clipped(lume_draw_list_t *list, uint16_t *pixels,
                                  int32_t width, int32_t height, uint32_t stride,
                                  const lume_render_dirty_t *clip);
+/* r299: execute commands intersecting `clip` directly into a caller-supplied
+ * buffer `dst` (e.g. an internal SRAM line-stripe ring) whose origin (0, 0)
+ * corresponds to (clip->x0, clip->y0) in frame coordinates and whose row
+ * stride is `dst_stride` pixels (>= clip->x1 - clip->x0). Output pixels are
+ * bit-exact to lume_render_execute_clipped() into a full framebuffer. */
+void lume_render_execute_clipped_to(lume_draw_list_t *list, uint16_t *dst,
+                                    int32_t frame_w, int32_t frame_h,
+                                    uint32_t dst_stride,
+                                    const lume_render_dirty_t *clip);
 /* K6 r289: execute commands clipped to every rect in `damage` (NULL = full frame). */
 void lume_render_execute_damage(lume_draw_list_t *list, uint16_t *pixels,
                                 int32_t width, int32_t height, uint32_t stride,

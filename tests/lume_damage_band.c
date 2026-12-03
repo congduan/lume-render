@@ -446,6 +446,63 @@ static void test_speedometer_hub_overlap(void)
            100.0 * (double)(r289_px - r293_px) / (double)r289_px);
 }
 
+static void test_merge_windows(void)
+{
+    /* 1. Two close horizontal bands with small gap (80 px <= 256 px) merge to 1 window. */
+    {
+        lume_damage_bands_t in = {0}, out = {0};
+        in.rects[0] = (lume_render_dirty_t){20, 40, 60, 60, 1};
+        in.rects[1] = (lume_render_dirty_t){64, 40, 100, 60, 1};
+        in.count = 2;
+        lume_damage_bands_merge_windows(&in, &out, 256);
+        assert(out.count == 1);
+        assert(out.rects[0].x0 == 20 && out.rects[0].y0 == 40 &&
+               out.rects[0].x1 == 100 && out.rects[0].y1 == 60);
+    }
+    /* 2. Far-apart bands (gap = 5600 px > 256 px, like invaders alien rows) stay separate. */
+    {
+        lume_damage_bands_t in = {0}, out = {0};
+        in.rects[0] = (lume_render_dirty_t){40, 80, 440, 110, 1};
+        in.rects[1] = (lume_render_dirty_t){40, 124, 440, 154, 1};
+        in.count = 2;
+        lume_damage_bands_merge_windows(&in, &out, 256);
+        assert(out.count == 2);
+    }
+    /* 3. Non-overlapping guard: merging A and B must not swallow an unrelated C in between. */
+    {
+        lume_damage_bands_t in = {0}, out = {0};
+        in.rects[0] = (lume_render_dirty_t){10, 10, 20, 20, 1};
+        in.rects[1] = (lume_render_dirty_t){22, 10, 32, 20, 1};
+        in.rects[2] = (lume_render_dirty_t){18, 12, 24, 18, 1};
+        /* Make C strictly disjoint from A and B by shifting A/B slightly in Y */
+        in.rects[0] = (lume_render_dirty_t){10, 10, 20, 16, 1};
+        in.rects[1] = (lume_render_dirty_t){24, 16, 34, 22, 1};
+        in.rects[2] = (lume_render_dirty_t){20, 10, 24, 16, 1}; /* touches A, in bbox of A+B */
+        in.count = 3;
+        lume_damage_bands_merge_windows(&in, &out, 256);
+        /* Verify every output pair is strictly disjoint and covers all inputs. */
+        for (int i = 0; i < out.count; i++) {
+            for (int j = i + 1; j < out.count; j++) {
+                const lume_render_dirty_t *a = &out.rects[i];
+                const lume_render_dirty_t *b = &out.rects[j];
+                assert(!(a->x0 < b->x1 && a->x1 > b->x0 && a->y0 < b->y1 && a->y1 > b->y0));
+            }
+        }
+        for (int k = 0; k < in.count; k++) {
+            int covered = 0;
+            for (int i = 0; i < out.count; i++) {
+                if (out.rects[i].x0 <= in.rects[k].x0 && out.rects[i].y0 <= in.rects[k].y0 &&
+                    out.rects[i].x1 >= in.rects[k].x1 && out.rects[i].y1 >= in.rects[k].y1) {
+                    covered = 1;
+                    break;
+                }
+            }
+            assert(covered);
+        }
+    }
+    puts("PASS merge_windows (close-merge, invaders-gap-keep, disjoint-invariant)");
+}
+
 int main(void)
 {
     (void)lume_raster_line;
@@ -454,6 +511,7 @@ int main(void)
     test_geometric_cases();
     test_occlusion_subtraction();
     test_speedometer_hub_overlap();
+    test_merge_windows();
     puts("ALL PASS: lume_damage_band");
     return 0;
 }

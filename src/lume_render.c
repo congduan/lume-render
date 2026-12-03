@@ -499,6 +499,70 @@ void lume_damage_bands_compact(lume_damage_bands_t *b)
     } while (merged);
 }
 
+void lume_damage_bands_merge_windows(const lume_damage_bands_t *in,
+                                     lume_damage_bands_t *out,
+                                     int32_t max_waste_px)
+{
+    if (!out) return;
+    out->count = 0;
+    if (!in || in->count <= 0) return;
+    for (int i = 0; i < in->count && i < LUME_DAMAGE_MAX_BANDS; i++) {
+        const lume_render_dirty_t *r = &in->rects[i];
+        if (r->valid && r->x1 > r->x0 && r->y1 > r->y0) {
+            out->rects[out->count++] = *r;
+        }
+    }
+    if (out->count <= 1 || max_waste_px < 0) return;
+
+    int merged;
+    do {
+        merged = 0;
+        int best_i = -1, best_j = -1;
+        int64_t best_waste = (int64_t)max_waste_px + 1;
+        lume_render_dirty_t best_u = {0};
+
+        for (int i = 0; i < out->count; i++) {
+            const lume_render_dirty_t *a = &out->rects[i];
+            int64_t area_a = (int64_t)(a->x1 - a->x0) * (a->y1 - a->y0);
+            for (int j = i + 1; j < out->count; j++) {
+                const lume_render_dirty_t *c = &out->rects[j];
+                int32_t ux0 = a->x0 < c->x0 ? a->x0 : c->x0;
+                int32_t uy0 = a->y0 < c->y0 ? a->y0 : c->y0;
+                int32_t ux1 = a->x1 > c->x1 ? a->x1 : c->x1;
+                int32_t uy1 = a->y1 > c->y1 ? a->y1 : c->y1;
+                int64_t area_c = (int64_t)(c->x1 - c->x0) * (c->y1 - c->y0);
+                int64_t area_u = (int64_t)(ux1 - ux0) * (uy1 - uy0);
+                int64_t waste = area_u - (area_a + area_c);
+                if (waste < 0) waste = 0;
+                if (waste >= best_waste) continue;
+
+                int overlaps_other = 0;
+                for (int k = 0; k < out->count; k++) {
+                    if (k == i || k == j) continue;
+                    const lume_render_dirty_t *o = &out->rects[k];
+                    if (ux0 < o->x1 && ux1 > o->x0 && uy0 < o->y1 && uy1 > o->y0) {
+                        overlaps_other = 1;
+                        break;
+                    }
+                }
+                if (overlaps_other) continue;
+
+                best_waste = waste;
+                best_i = i;
+                best_j = j;
+                best_u = (lume_render_dirty_t){ux0, uy0, ux1, uy1, 1};
+            }
+        }
+        if (best_i >= 0) {
+            out->rects[best_i] = best_u;
+            memmove(&out->rects[best_j], &out->rects[best_j + 1],
+                    (size_t)(out->count - best_j - 1) * sizeof(out->rects[0]));
+            out->count--;
+            merged = 1;
+        }
+    } while (merged);
+}
+
 void lume_render_init(lume_draw_list_t *list, lume_draw_cmd_t *storage, size_t capacity)
 {
     list->items = storage; list->count = 0; list->capacity = capacity;
@@ -923,11 +987,10 @@ int lume_render_list_covers_opaque(const lume_draw_list_t *list,
     return 0;
 }
 
-static void execute_one_clip(lume_draw_list_t *list, uint16_t *pixels,
-                             int32_t width, int32_t height, uint32_t stride,
-                             int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1)
+static void execute_one_clip_dst(lume_draw_list_t *list, uint16_t *sub_px,
+                                 int32_t width, int32_t height, uint32_t stride,
+                                 int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1)
 {
-    uint16_t *sub_px = pixels + (size_t)cy0 * stride + cx0;
     int32_t sub_w = cx1 - cx0;
     int32_t sub_h = cy1 - cy0;
     lume_raster_surf_t s = {.px = sub_px, .w = sub_w, .h = sub_h, .stride = stride};
@@ -1035,6 +1098,14 @@ static void execute_one_clip(lume_draw_list_t *list, uint16_t *pixels,
     }
 }
 
+static void execute_one_clip(lume_draw_list_t *list, uint16_t *pixels,
+                             int32_t width, int32_t height, uint32_t stride,
+                             int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1)
+{
+    uint16_t *sub_px = pixels + (size_t)cy0 * stride + cx0;
+    execute_one_clip_dst(list, sub_px, width, height, stride, cx0, cy0, cx1, cy1);
+}
+
 void lume_render_execute_clipped(lume_draw_list_t *list, uint16_t *pixels,
                                  int32_t width, int32_t height, uint32_t stride,
                                  const lume_render_dirty_t *clip)
@@ -1055,6 +1126,29 @@ void lume_render_execute_clipped(lume_draw_list_t *list, uint16_t *pixels,
         if (cx0 >= cx1 || cy0 >= cy1) return;
     }
     execute_one_clip(list, pixels, width, height, stride, cx0, cy0, cx1, cy1);
+}
+
+void lume_render_execute_clipped_to(lume_draw_list_t *list, uint16_t *dst,
+                                    int32_t frame_w, int32_t frame_h,
+                                    uint32_t dst_stride,
+                                    const lume_render_dirty_t *clip)
+{
+    (void)lume_raster_line;
+    (void)lume_raster_blit;
+    list->dirty = (lume_render_dirty_t){0};
+    list->damage.count = 0;
+    if (!dst || frame_w <= 0 || frame_h <= 0) return;
+
+    int32_t cx0 = 0, cy0 = 0, cx1 = frame_w, cy1 = frame_h;
+    if (clip && clip->valid) {
+        if (clip->x0 > cx0) cx0 = clip->x0;
+        if (clip->y0 > cy0) cy0 = clip->y0;
+        if (clip->x1 < cx1) cx1 = clip->x1;
+        if (clip->y1 < cy1) cy1 = clip->y1;
+        if (cx0 >= cx1 || cy0 >= cy1) return;
+    }
+    if (dst_stride < (uint32_t)(cx1 - cx0)) return;
+    execute_one_clip_dst(list, dst, frame_w, frame_h, dst_stride, cx0, cy0, cx1, cy1);
 }
 
 void lume_render_execute_damage(lume_draw_list_t *list, uint16_t *pixels,
