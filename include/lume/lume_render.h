@@ -22,6 +22,11 @@ typedef struct {
      * so K1-K4 designated initialisers keep their meaning. */
     const uint16_t *pixels;
     int32_t src_w, src_h;
+    /* r297: optional A8 plane for LUME_DRAW_IMAGE (RGB565A8). It is a separate
+     * w*h byte plane after the colour plane, blended per pixel at execute time.
+     * NULL means opaque (original memcpy path). Appended at the tail so all
+     * earlier designated initialisers keep their meaning. */
+    const uint8_t *alpha_pixels;
 } lume_draw_cmd_t;
 typedef struct { int32_t x0, y0, x1, y1; int valid; } lume_render_dirty_t;
 

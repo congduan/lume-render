@@ -584,6 +584,23 @@ static void arc_tight_bbox(const lume_draw_cmd_t *c,
     *ay1 = (int64_t)c->y + (((int64_t)(smax > 0 ? R_out : r_in_m1) * smax) >> LUME_ARC_TRIG_SHIFT) + pad + 1;
 }
 
+/* r297: blend one RGB565A8 source pixel over an RGB565 destination. Channels
+ * are blended in raw 5/6/5 space with the same +128 rounding as
+ * lume_raster_blend(); A8 coverage 0..255 maps to 0..256 so 255 is exact. */
+static uint16_t blend_a8(uint16_t src, uint16_t dst, uint8_t a)
+{
+    if (a == 0) return dst;
+    if (a == 255) return src;
+    uint32_t cov = ((uint32_t)a * 256u + 127u) / 255u;
+    uint32_t inv = 256u - cov;
+    uint32_t sr = (src >> 11) & 31u, sg = (src >> 5) & 63u, sb = src & 31u;
+    uint32_t dr = (dst >> 11) & 31u, dg = (dst >> 5) & 63u, db = dst & 31u;
+    uint32_t r = (sr * cov + dr * inv + 128u) >> 8;
+    uint32_t g = (sg * cov + dg * inv + 128u) >> 8;
+    uint32_t b = (sb * cov + db * inv + 128u) >> 8;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
 static int cmd_covers_opaque(const lume_draw_cmd_t *c,
                              int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1)
 {
@@ -612,6 +629,8 @@ static int cmd_covers_opaque(const lume_draw_cmd_t *c,
         return 0;
     }
     if (c->kind == LUME_DRAW_IMAGE && c->pixels) {
+        /* r297: an A8 image is translucent; it cannot hide earlier commands. */
+        if (c->alpha_pixels) return 0;
         int32_t iw = c->src_w > 0 ? c->src_w : c->w;
         int32_t ih = c->src_h > 0 ? c->src_h : c->h;
         if (iw <= 0 || ih <= 0) return 0;
@@ -721,10 +740,24 @@ static void execute_one_clip(lume_draw_list_t *list, uint16_t *pixels,
             if (dx0 + cw > sub_w) cw = sub_w - dx0;
             if (dy0 + ch > sub_h) ch = sub_h - dy0;
             if (cw > 0 && ch > 0) {
-                for (int32_t row = 0; row < ch; row++) {
-                    memcpy(sub_px + (size_t)(dy0 + row) * stride + dx0,
-                           c->pixels + (size_t)(sy0 + row) * iw + sx0,
-                           (size_t)cw * sizeof(uint16_t));
+                if (c->alpha_pixels) {
+                    /* r297: RGB565A8 - colour plane then A8 plane; blend over
+                     * whatever earlier commands painted into this clip. */
+                    for (int32_t row = 0; row < ch; row++) {
+                        const uint16_t *srow = c->pixels + (size_t)(sy0 + row) * iw + sx0;
+                        const uint8_t *arow = c->alpha_pixels + (size_t)(sy0 + row) * iw + sx0;
+                        uint16_t *drow = sub_px + (size_t)(dy0 + row) * stride + dx0;
+                        for (int32_t col = 0; col < cw; col++) {
+                            uint8_t a = arow[col];
+                            if (a) drow[col] = blend_a8(srow[col], drow[col], a);
+                        }
+                    }
+                } else {
+                    for (int32_t row = 0; row < ch; row++) {
+                        memcpy(sub_px + (size_t)(dy0 + row) * stride + dx0,
+                               c->pixels + (size_t)(sy0 + row) * iw + sx0,
+                               (size_t)cw * sizeof(uint16_t));
+                    }
                 }
                 mark_dirty(list, (int64_t)cx0 + dx0, (int64_t)cy0 + dy0,
                            (int64_t)cx0 + dx0 + cw, (int64_t)cy0 + dy0 + ch, width, height);
