@@ -941,6 +941,11 @@ static int cmd_covers_opaque(const lume_draw_cmd_t *c,
                              int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1)
 {
     if (c->opacity && c->opacity < 257u) return 0;
+    if (c->has_clip &&
+        (c->clip_x0 > cx0 || c->clip_y0 > cy0 ||
+         c->clip_x1 < cx1 || c->clip_y1 < cy1)) {
+        return 0;
+    }
     if (c->kind == LUME_DRAW_RECT && c->w > 0 && c->h > 0) {
         return c->x <= cx0 && c->y <= cy0 &&
                (int64_t)c->x + c->w >= cx1 && (int64_t)c->y + c->h >= cy1;
@@ -995,10 +1000,6 @@ static void execute_one_clip_dst(lume_draw_list_t *list, uint16_t *sub_px,
                                  int32_t width, int32_t height, uint32_t stride,
                                  int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1)
 {
-    int32_t sub_w = cx1 - cx0;
-    int32_t sub_h = cy1 - cy0;
-    lume_raster_surf_t s = {.px = sub_px, .w = sub_w, .h = sub_h, .stride = stride};
-
     /* Skip commands fully occluded by a later opaque rect/rounded-core/image. */
     size_t start = 0;
     for (size_t i = list->count; i > 0; i--) {
@@ -1010,72 +1011,85 @@ static void execute_one_clip_dst(lume_draw_list_t *list, uint16_t *sub_px,
 
     for (size_t i = start; i < list->count; i++) {
         const lume_draw_cmd_t *c = &list->items[i];
+        int32_t ex0 = cx0, ey0 = cy0, ex1 = cx1, ey1 = cy1;
+        uint16_t *epx = sub_px;
+        if (c->has_clip) {
+            if (c->clip_x0 > ex0) ex0 = c->clip_x0;
+            if (c->clip_y0 > ey0) ey0 = c->clip_y0;
+            if (c->clip_x1 < ex1) ex1 = c->clip_x1;
+            if (c->clip_y1 < ey1) ey1 = c->clip_y1;
+            if (ex0 >= ex1 || ey0 >= ey1) continue;
+            epx = sub_px + (size_t)(ey0 - cy0) * stride + (size_t)(ex0 - cx0);
+        }
+        int32_t ew = ex1 - ex0;
+        int32_t eh = ey1 - ey0;
+        lume_raster_surf_t s = {.px = epx, .w = ew, .h = eh, .stride = stride};
         s.opacity = c->opacity;
         if (c->kind == LUME_DRAW_RECT && c->w > 0 && c->h > 0) {
             int64_t x1 = (int64_t)c->x + c->w, y1 = (int64_t)c->y + c->h;
-            if (c->x >= cx1 || x1 <= cx0 || c->y >= cy1 || y1 <= cy0) continue;
+            if (c->x >= ex1 || x1 <= ex0 || c->y >= ey1 || y1 <= ey0) continue;
             lume_raster_set_color(&s, c->color);
-            lume_raster_fill_rect(&s, c->x - cx0, c->y - cy0, c->w, c->h);
-            mark_dirty(list, c->x > cx0 ? c->x : cx0, c->y > cy0 ? c->y : cy0,
-                       x1 < cx1 ? x1 : cx1, y1 < cy1 ? y1 : cy1, width, height);
+            lume_raster_fill_rect(&s, c->x - ex0, c->y - ey0, c->w, c->h);
+            mark_dirty(list, c->x > ex0 ? c->x : ex0, c->y > ey0 ? c->y : ey0,
+                       x1 < ex1 ? x1 : ex1, y1 < ey1 ? y1 : ey1, width, height);
         } else if (c->kind == LUME_DRAW_ROUNDED_RECT && c->w > 0 && c->h > 0) {
             int64_t x1 = (int64_t)c->x + c->w, y1 = (int64_t)c->y + c->h;
-            if (c->x >= cx1 || x1 <= cx0 || c->y >= cy1 || y1 <= cy0) continue;
+            if (c->x >= ex1 || x1 <= ex0 || c->y >= ey1 || y1 <= ey0) continue;
             lume_raster_set_color(&s, c->color);
-            lume_raster_fill_rounded_rect(&s, c->x - cx0, c->y - cy0, c->w, c->h, c->radius);
-            mark_dirty(list, c->x > cx0 ? c->x : cx0, c->y > cy0 ? c->y : cy0,
-                       x1 < cx1 ? x1 : cx1, y1 < cy1 ? y1 : cy1, width, height);
+            lume_raster_fill_rounded_rect(&s, c->x - ex0, c->y - ey0, c->w, c->h, c->radius);
+            mark_dirty(list, c->x > ex0 ? c->x : ex0, c->y > ey0 ? c->y : ey0,
+                       x1 < ex1 ? x1 : ex1, y1 < ey1 ? y1 : ey1, width, height);
         } else if (c->kind == LUME_DRAW_ARC && c->w > 0 && c->h > 0) {
             int64_t ax0, ay0, ax1, ay1;
             arc_tight_bbox(c, &ax0, &ay0, &ax1, &ay1);
-            if (ax0 >= cx1 || ax1 <= cx0 || ay0 >= cy1 || ay1 <= cy0) continue;
+            if (ax0 >= ex1 || ax1 <= ex0 || ay0 >= ey1 || ay1 <= ey0) continue;
             /* O(1) inner-hole cull: if every corner of the clip rect lies strictly
              * inside the arc's empty inner hole (r_in - 2), no body or round-cap
              * pixel can intersect the clip rect. */
             int32_t hw = (c->h - 1) >> 1;
             int32_t r_in = c->w - hw;
             if (r_in > 2) {
-                int64_t dx0 = (int64_t)cx0 - c->x; if (dx0 < 0) dx0 = -dx0;
-                int64_t dx1 = (int64_t)(cx1 - 1) - c->x; if (dx1 < 0) dx1 = -dx1;
-                int64_t dy0 = (int64_t)cy0 - c->y; if (dy0 < 0) dy0 = -dy0;
-                int64_t dy1 = (int64_t)(cy1 - 1) - c->y; if (dy1 < 0) dy1 = -dy1;
+                int64_t dx0 = (int64_t)ex0 - c->x; if (dx0 < 0) dx0 = -dx0;
+                int64_t dx1 = (int64_t)(ex1 - 1) - c->x; if (dx1 < 0) dx1 = -dx1;
+                int64_t dy0 = (int64_t)ey0 - c->y; if (dy0 < 0) dy0 = -dy0;
+                int64_t dy1 = (int64_t)(ey1 - 1) - c->y; if (dy1 < 0) dy1 = -dy1;
                 int64_t mdx = dx0 > dx1 ? dx0 : dx1;
                 int64_t mdy = dy0 > dy1 ? dy0 : dy1;
                 int64_t hr = (int64_t)(r_in - 2);
                 if (mdx * mdx + mdy * mdy < hr * hr) continue;
             }
             lume_raster_set_color(&s, c->color);
-            lume_render_arc_fast(&s, c->x - cx0, c->y - cy0, c->w, c->from_deg, c->to_deg, c->h);
-            mark_dirty(list, ax0 > cx0 ? ax0 : cx0, ay0 > cy0 ? ay0 : cy0,
-                       ax1 < cx1 ? ax1 : cx1, ay1 < cy1 ? ay1 : cy1, width, height);
+            lume_render_arc_fast(&s, c->x - ex0, c->y - ey0, c->w, c->from_deg, c->to_deg, c->h);
+            mark_dirty(list, ax0 > ex0 ? ax0 : ex0, ay0 > ey0 ? ay0 : ey0,
+                       ax1 < ex1 ? ax1 : ex1, ay1 < ey1 ? ay1 : ey1, width, height);
         } else if (c->kind == LUME_DRAW_TEXT && c->utf8) {
             if (c->w > 0 && c->h > 0) {
                 int64_t x1 = (int64_t)c->x + c->w, y1 = (int64_t)c->y + c->h;
-                if (c->x >= cx1 || x1 <= cx0 || c->y >= cy1 || y1 <= cy0) continue;
+                if (c->x >= ex1 || x1 <= ex0 || c->y >= ey1 || y1 <= ey0) continue;
             }
             lume_draw_cmd_t shifted = *c;
-            shifted.x -= cx0;
-            shifted.y -= cy0;
-            lume_render_draw_text(sub_px, sub_w, sub_h, stride, &shifted);
+            shifted.x -= ex0;
+            shifted.y -= ey0;
+            lume_render_draw_text(epx, ew, eh, stride, &shifted);
             if (c->w > 0 && c->h > 0) {
                 int64_t x1 = (int64_t)c->x + c->w, y1 = (int64_t)c->y + c->h;
-                mark_dirty(list, c->x > cx0 ? c->x : cx0, c->y > cy0 ? c->y : cy0,
-                           x1 < cx1 ? x1 : cx1, y1 < cy1 ? y1 : cy1, width, height);
+                mark_dirty(list, c->x > ex0 ? c->x : ex0, c->y > ey0 ? c->y : ey0,
+                           x1 < ex1 ? x1 : ex1, y1 < ey1 ? y1 : ey1, width, height);
             }
         } else if (c->kind == LUME_DRAW_IMAGE && c->pixels) {
             int32_t iw = c->src_w > 0 ? c->src_w : c->w;
             int32_t ih = c->src_h > 0 ? c->src_h : c->h;
             if (iw <= 0 || ih <= 0) continue;
-            int32_t rx = c->x - cx0;
-            int32_t ry = c->y - cy0;
+            int32_t rx = c->x - ex0;
+            int32_t ry = c->y - ey0;
             int32_t sx0 = rx < 0 ? -rx : 0;
             int32_t sy0 = ry < 0 ? -ry : 0;
             int32_t dx0 = rx + sx0;
             int32_t dy0 = ry + sy0;
             int32_t cw = iw - sx0;
             int32_t ch = ih - sy0;
-            if (dx0 + cw > sub_w) cw = sub_w - dx0;
-            if (dy0 + ch > sub_h) ch = sub_h - dy0;
+            if (dx0 + cw > ew) cw = ew - dx0;
+            if (dy0 + ch > eh) ch = eh - dy0;
             if (cw > 0 && ch > 0) {
                 if (c->alpha_pixels || c->opacity) {
                     /* r297: RGB565A8 - colour plane then A8 plane; blend over
@@ -1084,7 +1098,7 @@ static void execute_one_clip_dst(lume_draw_list_t *list, uint16_t *sub_px,
                         const uint16_t *srow = c->pixels + (size_t)(sy0 + row) * iw + sx0;
                         const uint8_t *arow = c->alpha_pixels
                             ? c->alpha_pixels + (size_t)(sy0 + row) * iw + sx0 : NULL;
-                        uint16_t *drow = sub_px + (size_t)(dy0 + row) * stride + dx0;
+                        uint16_t *drow = epx + (size_t)(dy0 + row) * stride + dx0;
                         for (int32_t col = 0; col < cw; col++) {
                             uint8_t a = arow ? arow[col] : 255u;
                             if (c->opacity)
@@ -1094,13 +1108,13 @@ static void execute_one_clip_dst(lume_draw_list_t *list, uint16_t *sub_px,
                     }
                 } else {
                     for (int32_t row = 0; row < ch; row++) {
-                        memcpy(sub_px + (size_t)(dy0 + row) * stride + dx0,
+                        memcpy(epx + (size_t)(dy0 + row) * stride + dx0,
                                c->pixels + (size_t)(sy0 + row) * iw + sx0,
                                (size_t)cw * sizeof(uint16_t));
                     }
                 }
-                mark_dirty(list, (int64_t)cx0 + dx0, (int64_t)cy0 + dy0,
-                           (int64_t)cx0 + dx0 + cw, (int64_t)cy0 + dy0 + ch, width, height);
+                mark_dirty(list, (int64_t)ex0 + dx0, (int64_t)ey0 + dy0,
+                           (int64_t)ex0 + dx0 + cw, (int64_t)ey0 + dy0 + ch, width, height);
             }
         }
     }

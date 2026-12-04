@@ -29,6 +29,10 @@ typedef struct {
     const uint8_t *alpha_pixels;
     /* 0 = legacy opaque; otherwise Q8 opacity + 1 (1 = transparent). */
     uint16_t opacity;
+    /* r306: optional per-command scissor clip in frame coordinates
+     * [clip_x0, clip_x1) x [clip_y0, clip_y1). 0 = unclipped (legacy). */
+    int32_t clip_x0, clip_y0, clip_x1, clip_y1;
+    uint8_t has_clip;
 } lume_draw_cmd_t;
 typedef struct { int32_t x0, y0, x1, y1; int valid; } lume_render_dirty_t;
 

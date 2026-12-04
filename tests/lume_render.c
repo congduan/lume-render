@@ -309,5 +309,103 @@ int main(void)
             puts("PASS r299 SRAM stripe lume_render_execute_clipped_to (full + sub-rect bit-exact)");
         }
     }
+
+    /* r306: per-command scissor clipping (has_clip) across all 5 draw kinds,
+     * opaque-cover rejection, empty-clip skip, and tiled/striped bit-identity. */
+    {
+        static uint16_t img[32 * 24];
+        static uint8_t img_a[32 * 24];
+        for (int i = 0; i < 32 * 24; i++) {
+            img[i] = (uint16_t)(0x2104u + (i * 29u));
+            img_a[i] = (uint8_t)((i * 13u) & 0xFFu);
+        }
+        lume_draw_cmd_t ccmds[8];
+        lume_draw_list_t clist;
+        lume_render_init(&clist, ccmds, 8);
+        /* Unclipped background */
+        assert(lume_render_push(&clist, (lume_draw_cmd_t){
+            .kind=LUME_DRAW_RECT, .x=0, .y=0, .w=W, .h=H, .color=0x0841}) == 0);
+        /* Clipped opaque rect: covers full WxH geometrically, clipped to [10,50)x[12,48) */
+        assert(lume_render_push(&clist, (lume_draw_cmd_t){
+            .kind=LUME_DRAW_RECT, .x=0, .y=0, .w=W, .h=H, .color=0xF800,
+            .clip_x0=10, .clip_y0=12, .clip_x1=50, .clip_y1=48, .has_clip=1}) == 0);
+        /* Clipped rounded rect overflowing left and top of clip */
+        assert(lume_render_push(&clist, (lume_draw_cmd_t){
+            .kind=LUME_DRAW_ROUNDED_RECT, .x=4, .y=6, .w=52, .h=46, .radius=8, .color=0x07E0,
+            .clip_x0=14, .clip_y0=16, .clip_x1=46, .clip_y1=44, .has_clip=1}) == 0);
+        /* Clipped opaque image */
+        assert(lume_render_push(&clist, (lume_draw_cmd_t){
+            .kind=LUME_DRAW_IMAGE, .x=8, .y=14, .w=32, .h=24, .pixels=img, .src_w=32, .src_h=24,
+            .clip_x0=16, .clip_y0=18, .clip_x1=34, .clip_y1=34, .has_clip=1}) == 0);
+        /* Clipped A8 image */
+        assert(lume_render_push(&clist, (lume_draw_cmd_t){
+            .kind=LUME_DRAW_IMAGE, .x=22, .y=18, .w=32, .h=24, .pixels=img, .src_w=32, .src_h=24,
+            .alpha_pixels=img_a,
+            .clip_x0=28, .clip_y0=20, .clip_x1=44, .clip_y1=40, .has_clip=1}) == 0);
+        /* Clipped arc */
+        assert(lume_render_push(&clist, (lume_draw_cmd_t){
+            .kind=LUME_DRAW_ARC, .x=32, .y=32, .w=24, .h=5, .from_deg=0, .to_deg=360, .color=0x001F,
+            .clip_x0=14, .clip_y0=16, .clip_x1=46, .clip_y1=44, .has_clip=1}) == 0);
+        /* Clipped text overflowing clip on both X and Y */
+        assert(lume_render_push(&clist, (lume_draw_cmd_t){
+            .kind=LUME_DRAW_TEXT, .x=6, .y=22, .w=52, .h=20, .color=0xFFFF,
+            .utf8="CLIPPED", .font=&lume_font_14, .text_mode=LUME_TEXT_CLIP,
+            .text_align=LUME_TEXT_CENTER,
+            .clip_x0=18, .clip_y0=24, .clip_x1=42, .clip_y1=36, .has_clip=1}) == 0);
+
+        /* Opaque cover must NOT count a clipped rect outside its clip bounds */
+        lume_draw_cmd_t only_clipped[1] = { ccmds[1] };
+        lume_draw_list_t olist;
+        lume_render_init(&olist, only_clipped, 1);
+        olist.count = 1;
+        lume_render_dirty_t q_wide = {0, 0, W, H, 1};
+        lume_render_dirty_t q_inside = {12, 14, 48, 46, 1};
+        assert(lume_render_list_covers_opaque(&olist, &q_wide) == 0);
+        assert(lume_render_list_covers_opaque(&olist, &q_inside) == 1);
+
+        /* Full-frame render: zero bleed outside [10,50)x[12,48) over bg 0x0841 */
+        for (int i = 0; i < S * H; i++) ref[i] = got[i] = 0x5A5A;
+        lume_render_execute(&clist, ref, W, H, S);
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                if (x < 10 || x >= 50 || y < 12 || y >= 48) {
+                    assert(ref[(size_t)y * S + x] == 0x0841);
+                }
+            }
+        }
+        /* Disjoint 16x16 tiled render must be bit-identical to full-frame */
+        for (int ty = 0; ty < H; ty += 16) {
+            for (int tx = 0; tx < W; tx += 16) {
+                lume_render_dirty_t tile = {tx, ty, tx + 16, ty + 16, 1};
+                lume_render_execute_clipped(&clist, got, W, H, S, &tile);
+            }
+        }
+        assert(memcmp(got, ref, sizeof(got)) == 0);
+
+        /* 4-row SRAM stripe execute_clipped_to must also be bit-identical */
+        uint16_t stripe[4 * W];
+        for (int i = 0; i < S * H; i++) got[i] = 0x5A5A;
+        for (int y = 0; y < H; y += 4) {
+            lume_render_dirty_t clip = {0, y, W, y + 4, 1};
+            lume_render_execute_clipped_to(&clist, stripe, W, H, W, &clip);
+            for (int r = 0; r < 4; r++) {
+                memcpy(got + (size_t)(y + r) * S, stripe + (size_t)r * W, W * sizeof(uint16_t));
+            }
+        }
+        assert(memcmp(got, ref, sizeof(got)) == 0);
+
+        /* Empty/disjoint per-command clip must skip drawing and leave dirty invalid */
+        lume_draw_cmd_t empty_cmd[1] = {{
+            .kind=LUME_DRAW_RECT, .x=0, .y=0, .w=W, .h=H, .color=0xFFFF,
+            .clip_x0=20, .clip_y0=20, .clip_x1=20, .clip_y1=30, .has_clip=1
+        }};
+        lume_draw_list_t elist;
+        lume_render_init(&elist, empty_cmd, 1);
+        elist.count = 1;
+        lume_render_execute(&elist, got, W, H, S);
+        assert(!elist.dirty.valid);
+        assert(memcmp(got, ref, sizeof(got)) == 0);
+        puts("PASS r306 per-command scissor clip (all 5 kinds, opaque-cover, tiled+stripe bit-exact)");
+    }
     return 0;
 }
