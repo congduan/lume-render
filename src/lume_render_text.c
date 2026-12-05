@@ -158,7 +158,17 @@ static void glyph_blit(lume_raster_surf_t *surf, const lume_font_t *primary,
             uint32_t pixel = (uint32_t)row * g->box_w + (uint32_t)col;
             uint8_t alpha = coverage ? coverage[pixel] :
                             lume_glyph_coverage(resolved, g, pixel);
-            if (alpha) lume_raster_put(surf, gx + col, py, alpha == 255 ? 256 : (alpha * 256 + 127) / 255);
+            /* r311: ON text AA follows LVGL's lv_color_16_16_mix() mask path;
+             * canvas arc/circle strokes keep the legacy raster blend. */
+            if (alpha) {
+#if defined(LUME_R311_LVGL_EXACT_MIX)
+                lume_raster_put_lvgl(surf, gx + col, py,
+                                     alpha == 255 ? 256 : (alpha * 256 + 127) / 255);
+#else
+                lume_raster_put(surf, gx + col, py,
+                                alpha == 255 ? 256 : (alpha * 256 + 127) / 255);
+#endif
+            }
         }
     }
 }

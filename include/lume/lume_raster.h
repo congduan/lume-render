@@ -195,6 +195,10 @@ static inline void lume_raster_fill_rounded_rect(const lume_raster_surf_t *s,
     }
 }
 
+#if defined(LUME_R311_LVGL_EXACT_MIX)
+static inline uint16_t lume_raster_mix565_lvgl(uint16_t fg, uint16_t bg, int32_t a);
+#endif
+
 /* r307: LVGL-style border ring. Rect border is a hard 4-strip ring;
  * rounded border is outer_minus_inner coverage with a 1 px corner feather. */
 static inline void lume_raster_draw_border(const lume_raster_surf_t *s,
@@ -228,7 +232,11 @@ static inline void lume_raster_draw_border(const lume_raster_surf_t *s,
             int32_t cov = oc - ((ic * oc + 128) >> 8);
             if (cov <= 0) continue;
             int32_t a = s->opacity ? (cov * (int32_t)(s->opacity - 1u) + 128) >> 8 : cov;
+#if defined(LUME_R311_LVGL_EXACT_MIX)
+            row[xx] = a >= 255 ? s->color : lume_raster_mix565_lvgl(s->color, row[xx], a);
+#else
             row[xx] = a >= 256 ? s->color : lume_raster_blend(s, row[xx], a);
+#endif
         }
     }
 }
@@ -256,7 +264,11 @@ static inline void lume_raster_draw_shadow(const lume_raster_surf_t *s,
             int32_t cov = lume_raster_round_cov_at(x, y + 2, w, h, radius, xx, yy);
             if (!cov) continue;
             int32_t a = s->opacity ? (cov * (int32_t)(s->opacity - 1u) + 128) >> 8 : cov;
+#if defined(LUME_R311_LVGL_EXACT_MIX)
+            row[xx] = a >= 255 ? s->color : lume_raster_mix565_lvgl(s->color, row[xx], a);
+#else
             row[xx] = a >= 256 ? s->color : lume_raster_blend(s, row[xx], a);
+#endif
         }
     }
 }
@@ -279,6 +291,24 @@ static inline uint16_t lume_raster_mix565(uint16_t fg, uint16_t bg, int32_t a)
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
+/* r311: ON-only LVGL-exact mask mix. The OFF/LVGL reference draws text and
+ * button shadow/border through lv_draw_sw_blend_to_rgb565(), which calls
+ * lv_color_16_16_mix() in packed 5/6/5 after (a+4)>>3 quantization. Canvas
+ * primitives (arc/circle/line) are shared byte-for-byte with the OFF bridge,
+ * so they deliberately keep the legacy lume_raster_mix565() above. */
+#if defined(LUME_R311_LVGL_EXACT_MIX)
+static inline uint16_t lume_raster_mix565_lvgl(uint16_t fg, uint16_t bg, int32_t a)
+{
+    if (a <= 0) return bg;
+    if (a >= 255) return fg;
+    uint32_t mix = ((uint32_t)a + 4u) >> 3;              /* 0..31 */
+    uint32_t bgp = (uint32_t)(bg | ((uint32_t)bg << 16)) & 0x7E0F81Fu;
+    uint32_t fgp = (uint32_t)(fg | ((uint32_t)fg << 16)) & 0x7E0F81Fu;
+    uint32_t res = ((((fgp - bgp) * mix) >> 5) + bgp) & 0x7E0F81Fu;
+    return (uint16_t)((res >> 16) | res);
+}
+#endif
+
 /* dst over-blended with the stroke colour at alpha a (0..256). */
 static inline uint16_t lume_raster_blend(const lume_raster_surf_t *s,
                                          uint16_t dst, int32_t a)
@@ -297,6 +327,20 @@ static inline void lume_raster_put(const lume_raster_surf_t *s,
     uint16_t *p = s->px + (size_t)py * s->stride + px;
     *p = (a >= 256) ? s->color : lume_raster_blend(s, *p, a);
 }
+
+/* r311: text glyph coverage variant. Mirrors lume_raster_put() but blends
+ * through lv_color_16_16_mix() so ON text AA matches the LVGL reference. */
+#if defined(LUME_R311_LVGL_EXACT_MIX)
+static inline void lume_raster_put_lvgl(const lume_raster_surf_t *s,
+                                        int32_t px, int32_t py, int32_t a)
+{
+    if (a <= 0 || px < 0 || py < 0 || px >= s->w || py >= s->h) return;
+    if (s->opacity) a = (a * (int32_t)(s->opacity - 1u) + 128) >> 8;
+    if (a <= 0) return;
+    uint16_t *p = s->px + (size_t)py * s->stride + px;
+    *p = (a >= 255) ? s->color : lume_raster_mix565_lvgl(s->color, *p, a);
+}
+#endif
 
 /* Anti-aliased stroked segment from (x0,y0) to (x1,y1), width >= 1.
  * Coverage per pixel from the exact point-to-segment distance with a 1 px
