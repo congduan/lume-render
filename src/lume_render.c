@@ -920,9 +920,12 @@ static void lume_render_arc_fast(const lume_raster_surf_t *s,
     }
 }
 
-/* r297/r307: blend one RGB565A8 source pixel over an RGB565 destination using
- * the same LVGL-exact packed 5/6/5 mix as lume_raster_blend(); A8 coverage
- * 0..255 maps straight to the LVGL 8-bit mask domain. */
+/* r297/r307/r312: blend one RGB565A8 source pixel over an RGB565 destination
+ * using the legacy 8-bit packed 5/6/5 mix (lume_raster_mix565()); A8 coverage
+ * 0..255 maps straight to the 8-bit mask domain. This is NOT
+ * lv_color_16_16_mix() bit-exact (see the corrected note on
+ * lume_raster_mix565 in lume_raster.h); the LVGL-exact ON path is
+ * lume_raster_mix565_lvgl(). */
 static uint16_t blend_a8(uint16_t src, uint16_t dst, uint8_t a)
 {
     return lume_raster_mix565(src, dst, a);
@@ -1258,7 +1261,9 @@ static inline void copy_swap_words(uint16_t *dst, const uint16_t *src, size_t co
     for (; i < count; i++) dst[i] = blend_bswap16(src[i]);
 }
 
-/* r307: bit-exact match to lume_raster_blend()/LVGL lv_color_16_16_mix(). */
+/* r307/r312: matches lume_raster_blend(), which routes through the legacy
+ * 8-bit lume_raster_mix565(); it is NOT bit-exact to LVGL
+ * lv_color_16_16_mix() (that is lume_raster_mix565_lvgl(), ON-only). */
 static inline uint16_t blend_rgb565_px(uint16_t src, uint16_t dst, uint32_t a)
 {
     return lume_raster_mix565(src, dst, (int32_t)a);

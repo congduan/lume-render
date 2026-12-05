@@ -273,12 +273,23 @@ static inline void lume_raster_draw_shadow(const lume_raster_surf_t *s,
     }
 }
 
-/* r307: bit-exact replica of LVGL 9.3.0 lv_color_16_16_mix()
- * (firmware/components/lvgl/src/misc/lv_color.c:316-334). The vendored LVGL
- * blends solid colour + 8-bit mask directly in packed 5/6/5 space after
- * quantising the 8-bit alpha to 5 bits with (a+4)>>3; it does NOT expand to
- * RGB888 and round back (verified against lv_color.c on 20,736 colour/alpha
- * combinations, 0 mismatches). a is 0..256; 256 maps to full coverage. */
+/* r307/r312: legacy 8-bit RGB565 mix used by the shared Canvas/OFF raster
+ * path. This is a straight per-channel `(fg*a + bg*(256-a) + 128) >> 8`
+ * blend in packed 5/6/5 space. It is NOT a bit-exact replica of LVGL 9.3.0
+ * lv_color_16_16_mix() (firmware/components/lvgl/src/misc/lv_color.c:316-334):
+ * that function first quantises the 8-bit alpha to 5 bits with (a+4)>>3 and
+ * then mixes in packed 5/6/5, so the two disagree on roughly 67-74% of
+ * colour/alpha inputs (r312 host sweep: 30976 combos, 20621 mismatches).
+ *
+ * The earlier comment here claimed "bit-exact replica ... 0 mismatches",
+ * which was wrong and is corrected by r312.
+ *
+ * ON text glyph AA and the ON-only border/shadow primitives that need to
+ * match the LVGL reference instead go through lume_raster_mix565_lvgl()
+ * (r311, LUME_R311_LVGL_EXACT_MIX). Canvas primitives (arc/circle/line) and
+ * the OFF/LVGL bridge rasterise through this same source, so this legacy
+ * path is kept unchanged there for OFF/ON byte parity. a is 0..256; 256
+ * maps to full coverage. */
 static inline uint16_t lume_raster_mix565(uint16_t fg, uint16_t bg, int32_t a)
 {
     if (a <= 0) return bg;
