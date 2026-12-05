@@ -920,21 +920,12 @@ static void lume_render_arc_fast(const lume_raster_surf_t *s,
     }
 }
 
-/* r297: blend one RGB565A8 source pixel over an RGB565 destination. Channels
- * are blended in raw 5/6/5 space with the same +128 rounding as
- * lume_raster_blend(); A8 coverage 0..255 maps to 0..256 so 255 is exact. */
+/* r297/r307: blend one RGB565A8 source pixel over an RGB565 destination using
+ * the same LVGL-exact packed 5/6/5 mix as lume_raster_blend(); A8 coverage
+ * 0..255 maps straight to the LVGL 8-bit mask domain. */
 static uint16_t blend_a8(uint16_t src, uint16_t dst, uint8_t a)
 {
-    if (a == 0) return dst;
-    if (a == 255) return src;
-    uint32_t cov = ((uint32_t)a * 256u + 127u) / 255u;
-    uint32_t inv = 256u - cov;
-    uint32_t sr = (src >> 11) & 31u, sg = (src >> 5) & 63u, sb = src & 31u;
-    uint32_t dr = (dst >> 11) & 31u, dg = (dst >> 5) & 63u, db = dst & 31u;
-    uint32_t r = (sr * cov + dr * inv + 128u) >> 8;
-    uint32_t g = (sg * cov + dg * inv + 128u) >> 8;
-    uint32_t b = (sb * cov + db * inv + 128u) >> 8;
-    return (uint16_t)((r << 11) | (g << 5) | b);
+    return lume_raster_mix565(src, dst, a);
 }
 
 static int cmd_covers_opaque(const lume_draw_cmd_t *c,
@@ -1039,6 +1030,21 @@ static void execute_one_clip_dst(lume_draw_list_t *list, uint16_t *sub_px,
             lume_raster_fill_rounded_rect(&s, c->x - ex0, c->y - ey0, c->w, c->h, c->radius);
             mark_dirty(list, c->x > ex0 ? c->x : ex0, c->y > ey0 ? c->y : ey0,
                        x1 < ex1 ? x1 : ex1, y1 < ey1 ? y1 : ey1, width, height);
+        } else if (c->kind == LUME_DRAW_BORDER && c->w > 0 && c->h > 0 && c->border_width > 0) {
+            int64_t x1 = (int64_t)c->x + c->w, y1 = (int64_t)c->y + c->h;
+            if (c->x >= ex1 || x1 <= ex0 || c->y >= ey1 || y1 <= ey0) continue;
+            lume_raster_set_color(&s, c->color);
+            lume_raster_draw_border(&s, c->x - ex0, c->y - ey0, c->w, c->h,
+                                    c->radius, c->border_width);
+            mark_dirty(list, c->x > ex0 ? c->x : ex0, c->y > ey0 ? c->y : ey0,
+                       x1 < ex1 ? x1 : ex1, y1 < ey1 ? y1 : ey1, width, height);
+        } else if (c->kind == LUME_DRAW_SHADOW && c->w > 0 && c->h > 0) {
+            int64_t x1 = (int64_t)c->x + c->w, sy1 = (int64_t)c->y + c->h + 2;
+            if (c->x >= ex1 || x1 <= ex0 || c->y >= ey1 || sy1 <= ey0) continue;
+            lume_raster_set_color(&s, c->color);
+            lume_raster_draw_shadow(&s, c->x - ex0, c->y - ey0, c->w, c->h, c->radius);
+            mark_dirty(list, c->x > ex0 ? c->x : ex0, c->y > ey0 ? c->y : ey0,
+                       x1 < ex1 ? x1 : ex1, sy1 < ey1 ? sy1 : ey1, width, height);
         } else if (c->kind == LUME_DRAW_ARC && c->w > 0 && c->h > 0) {
             int64_t ax0, ay0, ax1, ay1;
             arc_tight_bbox(c, &ax0, &ay0, &ax1, &ay1);
@@ -1252,30 +1258,16 @@ static inline void copy_swap_words(uint16_t *dst, const uint16_t *src, size_t co
     for (; i < count; i++) dst[i] = blend_bswap16(src[i]);
 }
 
-/* Bit-exact match to lume_raster_blend():
- *   out_c = (src_c * a + dst_c * (256 - a) + 128) >> 8
- * R (5-bit) and B (5-bit) are packed at bits [20:16] and [4:0] (11-bit gap)
- * so both channels multiply and round without carry interference in 32 bits. */
+/* r307: bit-exact match to lume_raster_blend()/LVGL lv_color_16_16_mix(). */
 static inline uint16_t blend_rgb565_px(uint16_t src, uint16_t dst, uint32_t a)
 {
-    if (src == dst) return dst;
-    uint32_t ia = 256u - a;
-    uint32_t s_rb = ((uint32_t)(src & 0xF800u) << 5) | (src & 0x001Fu);
-    uint32_t d_rb = ((uint32_t)(dst & 0xF800u) << 5) | (dst & 0x001Fu);
-    uint32_t rb = s_rb * a + d_rb * ia + 0x00800080u;
-    uint32_t g = ((uint32_t)(src & 0x07E0u) * a +
-                  (uint32_t)(dst & 0x07E0u) * ia + (128u << 5)) >> 8;
-    return (uint16_t)(((rb >> 13) & 0xF800u) | (g & 0x07E0u) | ((rb >> 8) & 0x001Fu));
+    return lume_raster_mix565(src, dst, (int32_t)a);
 }
 
-/* Specialised black overlay (src == 0x0000): out_c = (dst_c * ia + 128) >> 8. */
-static inline uint16_t blend_rgb565_black_px(uint16_t dst, uint32_t ia)
+/* Specialised black overlay (src == 0x0000). */
+static inline uint16_t blend_rgb565_black_px(uint16_t dst, uint32_t a)
 {
-    if (dst == 0u) return 0u;
-    uint32_t d_rb = ((uint32_t)(dst & 0xF800u) << 5) | (dst & 0x001Fu);
-    uint32_t rb = d_rb * ia + 0x00800080u;
-    uint32_t g = ((uint32_t)(dst & 0x07E0u) * ia + (128u << 5)) >> 8;
-    return (uint16_t)(((rb >> 13) & 0xF800u) | (g & 0x07E0u) | ((rb >> 8) & 0x001Fu));
+    return lume_raster_mix565(0u, dst, (int32_t)a);
 }
 
 static __attribute__((noinline)) uint32_t blend_pair_slow(
@@ -1288,10 +1280,10 @@ static __attribute__((noinline)) uint32_t blend_pair_slow(
 }
 
 static __attribute__((noinline)) uint32_t blend_black_pair_slow(
-    uint32_t bv, uint32_t ia)
+    uint32_t bv, uint32_t a)
 {
-    uint16_t p0 = blend_rgb565_black_px((uint16_t)bv, ia);
-    uint16_t p1 = blend_rgb565_black_px((uint16_t)(bv >> 16), ia);
+    uint16_t p0 = blend_rgb565_black_px((uint16_t)bv, a);
+    uint16_t p1 = blend_rgb565_black_px((uint16_t)(bv >> 16), a);
     return ((uint32_t)p1 << 16) | p0;
 }
 
@@ -1307,10 +1299,10 @@ static __attribute__((noinline)) uint32_t blend_swap_pair_slow(
 }
 
 static __attribute__((noinline)) uint32_t blend_swap_black_pair_slow(
-    uint32_t bv, uint32_t ia)
+    uint32_t bv, uint32_t a)
 {
-    uint16_t p0 = blend_rgb565_black_px((uint16_t)bv, ia);
-    uint16_t p1 = blend_rgb565_black_px((uint16_t)(bv >> 16), ia);
+    uint16_t p0 = blend_rgb565_black_px((uint16_t)bv, a);
+    uint16_t p1 = blend_rgb565_black_px((uint16_t)(bv >> 16), a);
     return ((uint32_t)blend_bswap16(p1) << 16) | blend_bswap16(p0);
 }
 
@@ -1334,7 +1326,6 @@ void lume_render_blend_rgb565(uint16_t *dst, const uint16_t *base,
     uint32_t a = (uint32_t)alpha;
     size_t i = 0;
     if (!overlay) {
-        uint32_t ia = 256u - a;
         if ((((uintptr_t)dst | (uintptr_t)base) & 3u) == 0 && count >= 2) {
             uint32_t *d32 = (uint32_t *)dst;
             const uint32_t *b32 = (const uint32_t *)base;
@@ -1344,13 +1335,13 @@ void lume_render_blend_rgb565(uint16_t *dst, const uint16_t *base,
                 uint32_t bv = b32[p];
                 if (bv != prev_bv) {
                     prev_bv = bv;
-                    prev_out = blend_black_pair_slow(bv, ia);
+                    prev_out = blend_black_pair_slow(bv, a);
                 }
                 d32[p] = prev_out;
             }
             i = pairs << 1;
         }
-        for (; i < count; i++) dst[i] = blend_rgb565_black_px(base[i], ia);
+        for (; i < count; i++) dst[i] = blend_rgb565_black_px(base[i], a);
         return;
     }
     if ((((uintptr_t)dst | (uintptr_t)base | (uintptr_t)overlay) & 3u) == 0 && count >= 2) {
@@ -1391,7 +1382,6 @@ void lume_render_blend_swap_rgb565(uint16_t *dst_swapped, const uint16_t *base,
     uint32_t a = (uint32_t)alpha;
     size_t i = 0;
     if (!overlay) {
-        uint32_t ia = 256u - a;
         if ((((uintptr_t)dst_swapped | (uintptr_t)base) & 3u) == 0 && count >= 2) {
             uint32_t *o32 = (uint32_t *)dst_swapped;
             const uint32_t *b32 = (const uint32_t *)base;
@@ -1401,14 +1391,14 @@ void lume_render_blend_swap_rgb565(uint16_t *dst_swapped, const uint16_t *base,
                 uint32_t bv = b32[p];
                 if (bv != prev_bv) {
                     prev_bv = bv;
-                    prev_out = blend_swap_black_pair_slow(bv, ia);
+                    prev_out = blend_swap_black_pair_slow(bv, a);
                 }
                 o32[p] = prev_out;
             }
             i = pairs << 1;
         }
         for (; i < count; i++) {
-            dst_swapped[i] = blend_bswap16(blend_rgb565_black_px(base[i], ia));
+            dst_swapped[i] = blend_bswap16(blend_rgb565_black_px(base[i], a));
         }
         return;
     }

@@ -5,7 +5,8 @@
 #include "lume_render_font.h"
 
 typedef enum { LUME_DRAW_RECT, LUME_DRAW_ROUNDED_RECT, LUME_DRAW_ARC, LUME_DRAW_TEXT,
-               LUME_DRAW_IMAGE } lume_draw_kind_t; /* K5: retained RGB565 blit */
+               LUME_DRAW_IMAGE, LUME_DRAW_BORDER, LUME_DRAW_SHADOW
+} lume_draw_kind_t; /* K5: retained RGB565 blit; r307: border/shadow primitives */
 typedef enum { LUME_TEXT_WRAP, LUME_TEXT_CLIP, LUME_TEXT_DOTS } lume_text_mode_t;
 typedef enum { LUME_TEXT_LEFT, LUME_TEXT_CENTER, LUME_TEXT_RIGHT } lume_text_align_t;
 typedef struct {
@@ -33,6 +34,8 @@ typedef struct {
      * [clip_x0, clip_x1) x [clip_y0, clip_y1). 0 = unclipped (legacy). */
     int32_t clip_x0, clip_y0, clip_x1, clip_y1;
     uint8_t has_clip;
+    /* r307: border stroke width for LUME_DRAW_BORDER (tail: zero-init safe). */
+    int32_t border_width;
 } lume_draw_cmd_t;
 typedef struct { int32_t x0, y0, x1, y1; int valid; } lume_render_dirty_t;
 

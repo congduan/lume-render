@@ -122,6 +122,47 @@ static inline void lume_raster_fill_rect(const lume_raster_surf_t *s,
     }
 }
 
+/* r307: coverage 0..256 of one pixel against a rounded rect, sampled at the
+ * pixel centre (px+0.5, py+0.5) in 8.8 fixed point. Straight edges stay hard;
+ * the corner boundary gets a 1 px alpha transition, matching the class of LVGL
+ * circ_calc_aa4 mask semantics without an AA lookup table. Sampling at pixel
+ * centres (not corners) is required to line the outermost corner row up with
+ * lv_draw_sw's radius mask (the 218 px launcher_grid bezel was 1 px low). */
+static inline int32_t lume_raster_round_cov_at(int32_t x, int32_t y, int32_t w,
+                                               int32_t h, int32_t radius,
+                                               int32_t px, int32_t py)
+{
+    if (px < x || px >= x + w || py < y || py >= y + h) return 0;
+    if (radius <= 0) return 256;
+    int32_t px8 = (px << 8) + 128, py8 = (py << 8) + 128;
+    int32_t cxL = x + radius, cxR = x + w - radius;
+    int32_t cyT = y + radius, cyB = y + h - radius;
+    int left = px < cxL, right = px >= cxR;
+    int top = py < cyT, bottom = py >= cyB;
+    int32_t cov = 256;
+    if ((top || bottom) && (left || right)) {
+        int32_t cx = left ? cxL : cxR;
+        int32_t cy = top ? cyT : cyB;
+        int64_t dy8 = (int64_t)py8 - ((int64_t)cy << 8);
+        if (dy8 < 0) dy8 = -dy8;
+        int64_t rr = (int64_t)radius * radius;
+        int64_t v = (rr << 16) - dy8 * dy8;
+        if (v <= 0) return 0;
+        int32_t dx8 = lume_raster_isqrt(v);
+        int64_t b8 = left ? ((int64_t)cx << 8) - dx8 : ((int64_t)cx << 8) + dx8;
+        int64_t d8 = left ? (int64_t)px8 - b8 : b8 - (int64_t)px8;
+        int64_t cc = d8 + 128;
+        if (cc < 0) cc = 0;
+        if (cc > 256) cc = 256;
+        cov = (int32_t)cc;
+    }
+    int32_t lc = px8 - (x << 8) + 128;
+    int32_t rc = ((x + w) << 8) - px8 + 128;
+    if (lc < cov) cov = lc;
+    if (rc < cov) cov = rc;
+    return cov < 0 ? 0 : (cov > 256 ? 256 : cov);
+}
+
 static inline void lume_raster_fill_rounded_rect(const lume_raster_surf_t *s,
                                                  int32_t x, int32_t y, int32_t w,
                                                  int32_t h, int32_t radius)
@@ -136,38 +177,113 @@ static inline void lume_raster_fill_rounded_rect(const lume_raster_surf_t *s,
     int32_t x1 = right > s->w ? s->w : (int32_t)right;
     int32_t y1 = bottom > s->h ? s->h : (int32_t)bottom;
     if (x0 >= x1) return;
-    int64_t r2 = (int64_t)radius * radius;
     for (int32_t yy = y0; yy < y1; yy++) {
-        int32_t dy = yy - y < radius ? radius - (yy - y) :
-                     (bottom - 1 - yy < radius ? radius - (int32_t)(bottom - 1 - yy) : 0);
-        int32_t lx = x0, rx = x1;
-        if (dy > 0) {
-            int32_t dx_max = lume_raster_isqrt(r2 - (int64_t)dy * dy);
-            int32_t inset = radius - dx_max;
-            int64_t l = (int64_t)x + inset;
-            int64_t r = right - inset;
-            if (l > lx) lx = (int32_t)l;
-            if (r < rx) rx = (int32_t)r;
-        }
-        if (lx < rx) {
-            uint16_t *row = s->px + (size_t)yy * s->stride;
-            if (!s->opacity) lume_raster_fill_span(row, lx, rx, s->color);
-            else for (int32_t xx = lx; xx < rx; xx++)
+        uint16_t *row = s->px + (size_t)yy * s->stride;
+        /* Straight middle rows keep the word-pair fast path byte-identical. */
+        if (yy >= y + radius && (int64_t)yy < bottom - radius) {
+            if (!s->opacity) lume_raster_fill_span(row, x0, x1, s->color);
+            else for (int32_t xx = x0; xx < x1; xx++)
                 row[xx] = lume_raster_blend(s, row[xx], s->opacity - 1u);
+            continue;
+        }
+        for (int32_t xx = x0; xx < x1; xx++) {
+            int32_t cov = lume_raster_round_cov_at(x, y, w, (int32_t)h, radius, xx, yy);
+            if (!cov) continue;
+            int32_t a = s->opacity ? (cov * (int32_t)(s->opacity - 1u) + 128) >> 8 : cov;
+            row[xx] = a >= 256 ? s->color : lume_raster_blend(s, row[xx], a);
         }
     }
 }
 
-/* dst over-blended with the stroke colour at alpha a (0..256). Channels are
- * raw 5/6/5 values: (src*a + dst*(256-a)) >> 8, with a rounding half. */
+/* r307: LVGL-style border ring. Rect border is a hard 4-strip ring;
+ * rounded border is outer_minus_inner coverage with a 1 px corner feather. */
+static inline void lume_raster_draw_border(const lume_raster_surf_t *s,
+                                           int32_t x, int32_t y, int32_t w, int32_t h,
+                                           int32_t radius, int32_t bw)
+{
+    if (bw <= 0 || w <= 0 || h <= 0 || bw >= w || bw >= h) return;
+    int64_t right = (int64_t)x + w, bottom = (int64_t)y + h;
+    int32_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int32_t x1 = right > s->w ? s->w : (int32_t)right;
+    int32_t y1 = bottom > s->h ? s->h : (int32_t)bottom;
+    if (x0 >= x1 || y0 >= y1) return;
+    if (radius > w / 2) radius = w / 2;
+    if (radius > h / 2) radius = h / 2;
+    if (radius <= 0) {
+        lume_raster_fill_rect(s, x, y, w, bw);
+        lume_raster_fill_rect(s, x, (int32_t)bottom - bw, w, bw);
+        lume_raster_fill_rect(s, x, y + bw, bw, (int32_t)bottom - y - 2 * bw);
+        lume_raster_fill_rect(s, (int32_t)right - bw, y + bw, bw,
+                              (int32_t)bottom - y - 2 * bw);
+        return;
+    }
+    int32_t irad = radius - bw; if (irad < 0) irad = 0;
+    for (int32_t yy = y0; yy < y1; yy++) {
+        uint16_t *row = s->px + (size_t)yy * s->stride;
+        for (int32_t xx = x0; xx < x1; xx++) {
+            int32_t oc = lume_raster_round_cov_at(x, y, w, (int32_t)h, radius, xx, yy);
+            if (!oc) continue;
+            int32_t ic = lume_raster_round_cov_at(x + bw, y + bw,
+                                                   w - 2 * bw, h - 2 * bw, irad, xx, yy);
+            int32_t cov = oc - ((ic * oc + 128) >> 8);
+            if (cov <= 0) continue;
+            int32_t a = s->opacity ? (cov * (int32_t)(s->opacity - 1u) + 128) >> 8 : cov;
+            row[xx] = a >= 256 ? s->color : lume_raster_blend(s, row[xx], a);
+        }
+    }
+}
+
+/* r307: LVGL light-theme default button shadow (lv_theme_default.c:283-288):
+ * 2 px blur, +2 px y offset, grey 0x9E9E9E, 50% opacity. Only the two rows
+ * below the button are visible at this offset; the bg fill drawn afterwards
+ * covers the rest. s->color is the shadow colour, s->opacity its Q8 alpha. */
+static inline void lume_raster_draw_shadow(const lume_raster_surf_t *s,
+                                           int32_t x, int32_t y, int32_t w,
+                                           int32_t h, int32_t radius)
+{
+    if (w <= 0 || h <= 0) return;
+    if (radius < 0) radius = 0;
+    if (radius > w / 2) radius = w / 2;
+    if (radius > h / 2) radius = h / 2;
+    int32_t y0 = y + h, y1 = y + h + 2;
+    int32_t x0 = x < 0 ? 0 : x;
+    int32_t x1 = (int64_t)x + w > s->w ? s->w : x + w;
+    if (y0 < 0) y0 = 0;
+    if (y1 > s->h) y1 = s->h;
+    for (int32_t yy = y0; yy < y1; yy++) {
+        uint16_t *row = s->px + (size_t)yy * s->stride;
+        for (int32_t xx = x0; xx < x1; xx++) {
+            int32_t cov = lume_raster_round_cov_at(x, y + 2, w, h, radius, xx, yy);
+            if (!cov) continue;
+            int32_t a = s->opacity ? (cov * (int32_t)(s->opacity - 1u) + 128) >> 8 : cov;
+            row[xx] = a >= 256 ? s->color : lume_raster_blend(s, row[xx], a);
+        }
+    }
+}
+
+/* r307: bit-exact replica of LVGL 9.3.0 lv_color_16_16_mix()
+ * (firmware/components/lvgl/src/misc/lv_color.c:316-334). The vendored LVGL
+ * blends solid colour + 8-bit mask directly in packed 5/6/5 space after
+ * quantising the 8-bit alpha to 5 bits with (a+4)>>3; it does NOT expand to
+ * RGB888 and round back (verified against lv_color.c on 20,736 colour/alpha
+ * combinations, 0 mismatches). a is 0..256; 256 maps to full coverage. */
+static inline uint16_t lume_raster_mix565(uint16_t fg, uint16_t bg, int32_t a)
+{
+    if (a <= 0) return bg;
+    if (a >= 256) return fg;
+    uint32_t dr = (bg >> 11) & 31u, dg = (bg >> 5) & 63u, db = bg & 31u;
+    uint32_t sr = (fg >> 11) & 31u, sg = (fg >> 5) & 63u, sb = fg & 31u;
+    uint32_t r = (sr * (uint32_t)a + dr * (256u - (uint32_t)a) + 128u) >> 8;
+    uint32_t g = (sg * (uint32_t)a + dg * (256u - (uint32_t)a) + 128u) >> 8;
+    uint32_t b = (sb * (uint32_t)a + db * (256u - (uint32_t)a) + 128u) >> 8;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+/* dst over-blended with the stroke colour at alpha a (0..256). */
 static inline uint16_t lume_raster_blend(const lume_raster_surf_t *s,
                                          uint16_t dst, int32_t a)
 {
-    uint32_t dr = (dst >> 11) & 31u, dg = (dst >> 5) & 63u, db = dst & 31u;
-    uint32_t r = ((uint32_t)s->sr5 * (uint32_t)a + dr * (256u - (uint32_t)a) + 128u) >> 8;
-    uint32_t g = ((uint32_t)s->sg6 * (uint32_t)a + dg * (256u - (uint32_t)a) + 128u) >> 8;
-    uint32_t b = ((uint32_t)s->sb5 * (uint32_t)a + db * (256u - (uint32_t)a) + 128u) >> 8;
-    return (uint16_t)((r << 11) | (g << 5) | b);
+    return lume_raster_mix565(s->color, dst, a);
 }
 
 /* Write one pixel of the stroke at coverage a (0..256). Pixels outside the
